@@ -14,7 +14,7 @@ const GEMINI_MODEL = "gemini-3.6-flash";
 // 휴대폰용 웹 주소. 빌드할 때 app.config.json 의 mobileWebUrl 값이 여기에 들어간다.
 // (소스를 직접 고칠 필요 없이 app.config.json 만 수정하면 된다.)
 const MOBILE_WEB_URL = "https://elezelise77.github.io/budget/";
-const APP_VERSION = "1.6.0"; // 빌드할 때 package.json 의 version 이 들어간다
+const APP_VERSION = "1.7.0"; // 빌드할 때 package.json 의 version 이 들어간다
 function mobileLink(pairCode) {
     if (!MOBILE_WEB_URL)
         return "";
@@ -367,7 +367,7 @@ function extractJsonFromText(text, openChar, closeChar) {
 }
 async function callGeminiDirect(apiKey, model, promptText, base64, mimeType) {
     const payload = { contents: [{ parts: [{ text: promptText }, { inlineData: { mimeType, data: base64 } }] }] };
-    const json = await httpJson(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }, 60000);
+    const json = await httpJson(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }, 100000);
     if (json.error)
         throw new Error("[GEMINI_ERROR] " + (json.error.message || "Gemini API 오류"));
     if (!json.candidates || !json.candidates[0])
@@ -376,6 +376,30 @@ async function callGeminiDirect(apiKey, model, promptText, base64, mimeType) {
     if (!rawText)
         throw new Error("[EMPTY_TEXT] Gemini가 텍스트를 반환하지 않았습니다.");
     return rawText;
+}
+// 응답이 제한시간 안에 안 온 경우. 사진이 크거나 서버가 느릴 때 난다.
+function isTimeoutError(err) {
+    const m = String((err && err.message) || err || "");
+    return (err && (err.name === "AbortError" || err.timeout)) || /시간이 초과|timed? ?out|timeout/i.test(m);
+}
+// ---------- AI 인식 기록 ----------
+// 무엇이 언제 왜 실패했는지 나중에 볼 수 있게 이 PC 에 최근 50건을 남긴다. (가계부 데이터와는 무관, 시트에 올라가지 않음)
+const AI_LOG_KEY = "hh-ai-log";
+function aiLog(entry) {
+    try {
+        const list = JSON.parse(localStorage.getItem(AI_LOG_KEY) || "[]");
+        list.unshift({ at: new Date().toISOString(), ...entry });
+        localStorage.setItem(AI_LOG_KEY, JSON.stringify(list.slice(0, 50)));
+    }
+    catch (e) { /* 기록 실패는 무시 */ }
+}
+function aiLogRead() {
+    try {
+        return JSON.parse(localStorage.getItem(AI_LOG_KEY) || "[]");
+    }
+    catch (e) {
+        return [];
+    }
 }
 // 구글 AI 가 혼잡할 때 나는 오류인지 (잠깐 기다렸다 다시 하면 되는 종류)
 function isBusyError(msg) {
@@ -399,19 +423,32 @@ async function pickAlternateModel(apiKey, current) {
         return null;
     }
 }
-async function callGeminiWithRetry(apiKey, model, prompt, base64, mimeType, onAttempt) {
+async function callGeminiWithRetry(apiKey, model, prompt, base64, mimeType, onAttempt, tag) {
     const waits = [3000, 7000, 15000]; // 혼잡할수록 점점 더 기다린다
+    const imgKB = Math.round((base64 || "").length * 0.75 / 1024);
     let lastErr;
+    let timeouts = 0;
     for (let attempt = 0; attempt <= waits.length; attempt++) {
+        const t0 = Date.now();
         try {
             if (onAttempt)
                 onAttempt(attempt);
-            return await callGeminiDirect(apiKey, model, prompt, base64, mimeType);
+            const out = await callGeminiDirect(apiKey, model, prompt, base64, mimeType);
+            aiLog({ tag, model, attempt: attempt + 1, ms: Date.now() - t0, imgKB, ok: true });
+            return out;
         }
         catch (err) {
             lastErr = err;
-            if (err.name === "AbortError")
-                throw err;
+            aiLog({ tag, model, attempt: attempt + 1, ms: Date.now() - t0, imgKB, ok: false, err: String(err.message || err).slice(0, 300) });
+            // 시간 초과는 한 번만 바로 다시 (또 기다리면 몇 분이 걸린다). 그래도 안 되면 위에서 사진을 줄여 재시도한다.
+            if (isTimeoutError(err)) {
+                timeouts += 1;
+                if (timeouts < 2)
+                    continue;
+                const e = new Error("응답이 너무 오래 걸려요 (100초 초과)");
+                e.timeout = true;
+                throw e;
+            }
             if (isBusyError(err.message) && attempt < waits.length) {
                 await new Promise((r) => setTimeout(r, waits[attempt]));
                 continue;
@@ -425,11 +462,15 @@ async function callGeminiWithRetry(apiKey, model, prompt, base64, mimeType, onAt
         if (alt) {
             if (onAttempt)
                 onAttempt(-1, alt);
+            const t0 = Date.now();
             try {
-                return await callGeminiDirect(apiKey, alt, prompt, base64, mimeType);
+                const out = await callGeminiDirect(apiKey, alt, prompt, base64, mimeType);
+                aiLog({ tag, model: alt, attempt: "대체", ms: Date.now() - t0, imgKB, ok: true });
+                return out;
             }
             catch (e2) {
                 lastErr = e2;
+                aiLog({ tag, model: alt, attempt: "대체", ms: Date.now() - t0, imgKB, ok: false, err: String(e2.message || e2).slice(0, 300) });
             }
         }
         const e = new Error("구글 AI 서버가 지금 많이 붐빕니다. 1~2분 뒤에 다시 눌러주세요. (사진을 한 장씩 올리면 성공할 때가 많습니다)");
@@ -890,6 +931,56 @@ function BudgetBar({ spent, budget }) {
     const over = budget > 0 && spent > budget;
     return React.createElement("div", { className: "h-2.5 rounded-full overflow-hidden", style: { background: "#EFEAE0" } },
         React.createElement("div", { className: "h-2.5 rounded-full", style: { width: `${pct}%`, background: over ? C.negative : C.positive, transition: "width 0.6s cubic-bezier(0.16,1,0.3,1)" } }));
+}
+// ---------- 마지막 기록 시점 ----------
+// "어디서부터 밀린 걸 채워 넣어야 하나" 를 바로 알 수 있게, 지출 기록 중 가장 최근 날짜를 사람별로 뽑는다.
+function lastExpenseInfo(transactions) {
+    let latest = "";
+    const byOwner = {};
+    for (const t of transactions || []) {
+        if (!t || t.type !== "expense" || typeof t.date !== "string" || !t.date)
+            continue;
+        if (t.date > latest)
+            latest = t.date;
+        const o = (t.owner || "").trim();
+        if (o && (!byOwner[o] || t.date > byOwner[o]))
+            byOwner[o] = t.date;
+    }
+    const owners = Object.entries(byOwner).sort((a, b) => b[1].localeCompare(a[1])).slice(0, 4);
+    return { latest, owners };
+}
+function daysAgoLabel(dateStr) {
+    if (!dateStr)
+        return "";
+    const d = daysBetween(new Date(dateStr + "T12:00:00"), new Date());
+    if (d <= 0)
+        return "오늘";
+    if (d === 1)
+        return "어제";
+    return `${d}일 전`;
+}
+function LastRecordLine({ transactions, compact }) {
+    const info = useMemo(() => lastExpenseInfo(transactions), [transactions]);
+    if (!info.latest)
+        return React.createElement("div", { className: "text-xs", style: { color: C.muted } }, "\uC544\uC9C1 \uC9C0\uCD9C \uAE30\uB85D\uC774 \uC5C6\uC5B4\uC694.");
+    const days = daysBetween(new Date(info.latest + "T12:00:00"), new Date());
+    const stale = days >= 7;
+    const [, mm, dd] = info.latest.split("-");
+    return (React.createElement("div", { className: "flex items-center gap-2 flex-wrap text-xs" },
+        React.createElement("span", { className: "px-2 py-0.5 rounded-full font-medium", style: { background: stale ? C.negativeSoft : C.positiveSoft, color: stale ? C.negative : C.positive } },
+            "\uB9C8\uC9C0\uB9C9 \uAE30\uB85D ",
+            Number(mm),
+            "/",
+            Number(dd),
+            " \u00B7 ",
+            daysAgoLabel(info.latest)),
+        !compact && info.owners.length > 1 && info.owners.map(([o, d]) => (React.createElement("span", { key: o, style: { color: C.muted } },
+            o,
+            " ",
+            Number(d.slice(5, 7)),
+            "/",
+            Number(d.slice(8, 10))))),
+        !compact && stale && React.createElement("span", { style: { color: C.negative } }, "\u2014 \uADF8 \uB2E4\uC74C \uB0A0\uBD80\uD130 \uBC00\uB9B0 \uB0B4\uC5ED\uC744 \uC785\uB825\uD558\uC138\uC694")));
 }
 // 막대 아래 한 줄 + 초과 경고. 대시보드·생활비관리가 같은 것을 쓴다.
 function BudgetLine({ spent, budget, carry, topUp, over, small }) {
@@ -2006,6 +2097,8 @@ function MainApp({ cfg, onChangeServer, onSaveGeminiKey }) {
     const [pocketDraft, setPocketDraft] = useState(POCKET_DEFAULTS);
     const [settleDraft, setSettleDraft] = useState(SETTLE_DAY_DEFAULT);
     const [showSyncMsg, setShowSyncMsg] = useState(false);
+    const [showAiLog, setShowAiLog] = useState(false);
+    const [aiLogCopied, setAiLogCopied] = useState(false);
     const closeSettings = () => { setShowSettings(false); setIoMsg(null); setResetMode(null); setResetMsg(null); };
     const [importUrl, setImportUrl] = useState(""); // 옛 가계부 주소
     const [importing, setImporting] = useState(null); // {i, total} 진행 상황
@@ -2563,6 +2656,28 @@ function MainApp({ cfg, onChangeServer, onSaveGeminiKey }) {
                                     "\uAC1C \uBD88\uB7EC\uC624\uB294 \uC911..."))),
                             React.createElement("p", { className: "text-xs", style: { color: C.muted } }, "\uC9C0\uAE08 \uAC00\uACC4\uBD80\uC5D0 \uB4E4\uC5B4 \uC788\uB294 \uB0B4\uC6A9\uC740 \uB36E\uC5B4\uC368\uC9D1\uB2C8\uB2E4. \uAC71\uC815\uB418\uBA74 \uC704\uC5D0\uC11C \uBC31\uC5C5\uC744 \uBA3C\uC800 \uBC1B\uC544\uB450\uC138\uC694."))),
                         React.createElement("div", { className: "mt-5 pt-4", style: { borderTop: `1px dashed ${C.border}` } },
+                            React.createElement("div", { className: "flex items-center justify-between mb-1" },
+                                React.createElement("p", { className: "text-sm font-medium" }, "AI \uC778\uC2DD \uAE30\uB85D"),
+                                React.createElement("button", { onClick: () => setShowAiLog((v) => !v), className: "text-xs underline", style: { color: C.accent } }, showAiLog ? "접기" : "보기")),
+                            React.createElement("p", { className: "text-xs mb-2", style: { color: C.muted } },
+                                "\uC601\uC218\uC99D\u00B7\uCE74\uB4DC\uB0B4\uC5ED \uC778\uC2DD\uC774 \uC2E4\uD328\uD558\uBA74 \uC6D0\uC778\uC744 \uC5EC\uAE30\uC11C \uBCFC \uC218 \uC788\uC5B4\uC694. \uBB38\uC758\uD560 \uB54C ",
+                                React.createElement("b", null, "\uBCF5\uC0AC"),
+                                "\uD574\uC11C \uBCF4\uB0B4\uC8FC\uC138\uC694."),
+                            showAiLog && (() => {
+                                const log = aiLogRead();
+                                if (log.length === 0)
+                                    return React.createElement("div", { className: "text-xs", style: { color: C.muted } }, "\uC544\uC9C1 \uAE30\uB85D\uC774 \uC5C6\uC5B4\uC694.");
+                                const fmt = (e) => `${new Date(e.at).toLocaleString("ko-KR")} | ${e.tag || ""} | ${e.model} #${e.attempt} | ${(e.ms / 1000).toFixed(1)}초 | ${e.imgKB}KB | ${e.ok ? "성공" : "실패: " + e.err}`;
+                                return (React.createElement("div", null,
+                                    React.createElement("div", { className: "text-[11px] p-2.5 rounded-lg", style: { background: "#FAF9F6", border: `1px solid ${C.border}`, fontFamily: "monospace", maxHeight: 220, overflowY: "auto", whiteSpace: "pre-wrap", wordBreak: "break-all", color: C.inkSoft } }, log.slice(0, 20).map((e, i) => (React.createElement("div", { key: i, style: { color: e.ok ? C.inkSoft : C.negative, padding: "2px 0", borderBottom: `1px dotted ${C.border}` } }, fmt(e))))),
+                                    React.createElement("div", { className: "flex gap-2 mt-2" },
+                                        React.createElement("button", { onClick: async () => { const ok = await copyText(log.map(fmt).join("\n")); setAiLogCopied(ok); setTimeout(() => setAiLogCopied(false), 2000); }, className: "text-xs px-3 py-1.5 rounded-lg font-medium", style: { background: aiLogCopied ? C.positiveSoft : "#EFEAE0", color: aiLogCopied ? C.positive : C.inkSoft } }, aiLogCopied ? "✓ 복사했어요" : "전체 복사"),
+                                        React.createElement("button", { onClick: () => { try {
+                                                localStorage.removeItem(AI_LOG_KEY);
+                                            }
+                                            catch (e) { } setShowAiLog(false); }, className: "text-xs px-3 py-1.5 rounded-lg", style: { color: C.muted } }, "\uAE30\uB85D \uC9C0\uC6B0\uAE30"))));
+                            })()),
+                        React.createElement("div", { className: "mt-5 pt-4", style: { borderTop: `1px dashed ${C.border}` } },
                             React.createElement("p", { className: "text-xs text-center mb-3", style: { color: C.muted } },
                                 "\uC6B0\uB9AC\uC9D1 \uAC00\uACC4\uBD80 v",
                                 APP_VERSION),
@@ -2622,9 +2737,11 @@ function Dashboard({ transactions, savings, events, todos, budgets, totalSavings
                             ")"),
                         React.createElement("div", { style: { fontFamily: SERIF } }, formatWon(liquidFunds)))))),
         React.createElement("div", { className: "flex items-center justify-between flex-wrap gap-2 px-1" },
-            React.createElement("div", { className: "text-xs", style: { color: C.muted } },
-                periodLabel(period),
-                " \uACB0\uC0B0 \uAE30\uC900"),
+            React.createElement("div", { className: "flex items-center gap-3 flex-wrap" },
+                React.createElement("div", { className: "text-xs", style: { color: C.muted } },
+                    periodLabel(period),
+                    " \uACB0\uC0B0 \uAE30\uC900"),
+                React.createElement(LastRecordLine, { transactions: transactions, compact: true })),
             React.createElement("div", { className: "text-xs font-medium px-2.5 py-1 rounded-full", style: { background: daysToSettlement <= 0 ? C.negativeSoft : C.accentSoft, color: daysToSettlement <= 0 ? C.negative : C.accentDeep } }, settlementLabel)),
         React.createElement("div", { className: "grid grid-cols-2 gap-4 md:gap-5" },
             React.createElement(Card, { lift: true, style: { borderColor: livingOver > 0 ? C.negative : C.border } },
@@ -3342,7 +3459,7 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
             }
             const { base64, mimeType } = await fileToResizedBase64(file);
             setAiStage("AI 가 영수증을 읽는 중");
-            const rawText = await callGeminiWithRetry(cfg.geminiKey, GEMINI_MODEL, buildReceiptPrompt(todayStr()), base64, mimeType, (n, alt) => setAiStage(n === -1 ? `다른 모델(${alt})로 다시 시도하는 중` : n === 0 ? "AI 가 영수증을 읽는 중" : `구글 AI 가 붐벼서 기다렸다 다시 시도하는 중 (${n + 1}/4)`));
+            const rawText = await callGeminiWithRetry(cfg.geminiKey, GEMINI_MODEL, buildReceiptPrompt(todayStr()), base64, mimeType, (n, alt) => setAiStage(n === -1 ? `다른 모델(${alt})로 다시 시도하는 중` : n === 0 ? "AI 가 영수증을 읽는 중" : `다시 시도하는 중 (${n + 1}/4)`), "영수증 1건");
             setAiStage("결과를 정리하는 중");
             const ex = JSON.parse(extractJsonFromText(rawText, "{", "}"));
             const exType = ex.type === "income" ? "income" : "expense";
@@ -3385,17 +3502,32 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
         try {
             for (let i = 0; i < list.length; i++) {
                 const nth = list.length > 1 ? ` (${i + 1}/${list.length}장)` : "";
-                try {
-                    const { base64, mimeType } = await fileToResizedBase64(list[i], 1800, 0.85);
-                    setAiStage(`AI 가 거래내역을 읽는 중${nth}`);
-                    const rawText = await callGeminiWithRetry(cfg.geminiKey, GEMINI_MODEL, buildBatchPrompt(todayStr()), base64, mimeType, (n, alt) => setAiStage(n === -1 ? `다른 모델(${alt})로 다시 시도하는 중${nth}` : n === 0 ? `AI 가 거래내역을 읽는 중${nth}` : `구글 AI 가 붐벼서 기다렸다 다시 시도하는 중${nth} (${n + 1}/4)`));
+                const tag = `일괄 ${i + 1}/${list.length}` + (list[i].name ? ` (${list[i].name})` : "");
+                const stageFn = (n, alt) => setAiStage(n === -1 ? `다른 모델(${alt})로 다시 시도하는 중${nth}` : n === 0 ? `AI 가 거래내역을 읽는 중${nth}` : `다시 시도하는 중${nth} (${n + 1}/4)`);
+                const readOnce = async (maxDim, quality, label) => {
+                    const { base64, mimeType } = await fileToResizedBase64(list[i], maxDim, quality);
+                    const rawText = await callGeminiWithRetry(cfg.geminiKey, GEMINI_MODEL, buildBatchPrompt(todayStr()), base64, mimeType, stageFn, tag + label);
                     let arr = JSON.parse(extractJsonFromText(rawText, "[", "]"));
-                    arr = Array.isArray(arr) ? arr : [arr];
+                    return Array.isArray(arr) ? arr : [arr];
+                };
+                try {
+                    setAiStage(`AI 가 거래내역을 읽는 중${nth}`);
+                    let arr;
+                    try {
+                        arr = await readOnce(1800, 0.85, "");
+                    }
+                    catch (err) {
+                        // 시간 초과면 사진을 줄여서 한 번 더. 긴 카드내역 캡처는 이걸로 대부분 해결된다.
+                        if (!isTimeoutError(err))
+                            throw err;
+                        setAiStage(`사진을 작게 줄여서 다시 읽는 중${nth}`);
+                        arr = await readOnce(1280, 0.72, " · 축소");
+                    }
                     for (const it of arr)
                         all.push(it);
                 }
                 catch (err) {
-                    failed.push(`${i + 1}번째 사진: ${err.name === "AbortError" ? "시간 초과" : err.message}`);
+                    failed.push(`${i + 1}번째 사진: ${isTimeoutError(err) ? "응답 시간 초과 (사진을 줄여서도 실패)" : err.message}`);
                 }
                 setBatchCount({ done: i + 1, total: list.length });
             }
@@ -3568,6 +3700,8 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
                         React.createElement(IconTrash, { size: 13 }))))))))),
         React.createElement(Card, null,
             React.createElement(SectionTitle, null, editingTxId ? "거래 수정" : "거래 추가"),
+            !editingTxId && React.createElement("div", { className: "mb-3 -mt-1" },
+                React.createElement(LastRecordLine, { transactions: transactions })),
             React.createElement("datalist", { id: "tx-owner-suggestions" }, ownerNames.map((o) => React.createElement("option", { key: o, value: o }))),
             React.createElement("div", { className: "mb-4 pb-4 flex items-center gap-3 flex-wrap rounded-xl transition-all duration-150", onDragOver: (e) => { e.preventDefault(); if (!dragOver)
                     setDragOver(true); }, onDragLeave: (e) => { if (e.currentTarget === e.target)
