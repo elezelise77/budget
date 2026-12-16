@@ -14,7 +14,7 @@ const GEMINI_MODEL = "gemini-3.6-flash";
 // 휴대폰용 웹 주소. 빌드할 때 app.config.json 의 mobileWebUrl 값이 여기에 들어간다.
 // (소스를 직접 고칠 필요 없이 app.config.json 만 수정하면 된다.)
 const MOBILE_WEB_URL = "https://elezelise77.github.io/budget/";
-const APP_VERSION = "1.7.0"; // 빌드할 때 package.json 의 version 이 들어간다
+const APP_VERSION = "1.8.0"; // 빌드할 때 package.json 의 version 이 들어간다
 function mobileLink(pairCode) {
     if (!MOBILE_WEB_URL)
         return "";
@@ -69,7 +69,7 @@ function formatWonUnit(n) {
         str = `${n.toLocaleString("ko-KR")}원`;
     return (neg ? "-" : "") + str;
 }
-const todayStr = () => new Date().toISOString().slice(0, 10);
+const todayStr = () => toDateStr(new Date()); // 내 컴퓨터 시간 기준 (toISOString 은 UTC 라 아침 9시 전엔 어제 날짜가 된다)
 function parseDateStr(ds) {
     const parts = (ds || "").split("-").map(Number);
     if (parts.length !== 3 || parts.some(isNaN))
@@ -180,7 +180,12 @@ function txPocket(t) {
 //   초과        = 쓴 돈 - 쓸 수 있는 돈 (0 이상). 잔고와 따로 빨간 글씨로 보여준다.
 //   예산 막대   = 쓴 돈 / 예산 그대로. "예산은 예산" 이라 이월·입금으로 기준선을 늘리지 않는다.
 // 급여는 예산의 출처라서 채워 넣은 돈에 넣지 않는다. 더하면 이중 계산이 된다.
-function isPocketTopUp(t) { return t.type === "income" && t.category !== "급여"; }
+// 잔고조정: 실제 통장 금액에 맞추려고 넣는 차액. 지출·입금 통계에는 잡지 않고 잔고에만 반영한다.
+const ADJUST_CAT = "잔고조정";
+function isAdjust(t) { return !!t && t.category === ADJUST_CAT; }
+function isRealExpense(t) { return t.type === "expense" && !isAdjust(t); }
+function adjustSigned(t) { return t.type === "income" ? Number(t.amount || 0) : -Number(t.amount || 0); }
+function isPocketTopUp(t) { return t.type === "income" && t.category !== "급여" && !isAdjust(t); }
 function isSalary(t) { return t.type === "income" && t.category === "급여"; }
 // 급여는 결산이 시작되기 "전"에 들어와서 그 결산을 굴리는 돈이다.
 // 예) 9/10 이나 9/15 에 받은 급여는 8/16~9/15 결산이 아니라 9/16~10/15 결산의 급여다.
@@ -211,10 +216,12 @@ function periodRaw(transactions, budgets, period) {
     const sum = (f) => periodTx.filter(f).reduce((s, t) => s + Number(t.amount || 0), 0);
     return {
         budgetObj,
-        livingExpense: sum((t) => t.type === "expense" && txPocket(t) !== "incidental"),
-        incidentalExpense: sum((t) => t.type === "expense" && txPocket(t) === "incidental"),
+        livingExpense: sum((t) => isRealExpense(t) && txPocket(t) !== "incidental"),
+        incidentalExpense: sum((t) => isRealExpense(t) && txPocket(t) === "incidental"),
         livingTopUp: sum((t) => isPocketTopUp(t) && txPocket(t) !== "incidental"),
         incidentalTopUp: sum((t) => isPocketTopUp(t) && txPocket(t) === "incidental"),
+        livingAdjust: periodTx.filter((t) => isAdjust(t) && txPocket(t) !== "incidental").reduce((s, t) => s + adjustSigned(t), 0),
+        incidentalAdjust: periodTx.filter((t) => isAdjust(t) && txPocket(t) === "incidental").reduce((s, t) => s + adjustSigned(t), 0),
     };
 }
 function computePocketBalances(transactions, budgets, period) {
@@ -227,14 +234,15 @@ function computePocketBalances(transactions, budgets, period) {
     let livingCarry = 0, incidentalCarry = 0;
     for (let n = 0; n < MAX_CARRY_PERIODS; n++) {
         const r = periodRaw(transactions, budgets, cur);
-        const livingAvail = livingCarry + r.budgetObj.total + r.livingTopUp;
-        const incidentalAvail = incidentalCarry + r.budgetObj.incidental + r.incidentalTopUp;
+        const livingAvail = livingCarry + r.budgetObj.total + r.livingTopUp + r.livingAdjust;
+        const incidentalAvail = incidentalCarry + r.budgetObj.incidental + r.incidentalTopUp + r.incidentalAdjust;
         const livingBalance = Math.max(0, livingAvail - r.livingExpense);
         const incidentalBalance = Math.max(0, incidentalAvail - r.incidentalExpense);
         if (cur.start.getTime() >= period.start.getTime()) {
             return {
                 ...r, livingCarry, incidentalCarry, livingAvail, incidentalAvail,
                 livingBalance, incidentalBalance,
+                livingRaw: livingAvail - r.livingExpense, incidentalRaw: incidentalAvail - r.incidentalExpense,
                 livingOver: Math.max(0, r.livingExpense - livingAvail),
                 incidentalOver: Math.max(0, r.incidentalExpense - incidentalAvail),
                 liquidFunds: livingBalance + incidentalBalance,
@@ -246,12 +254,13 @@ function computePocketBalances(transactions, budgets, period) {
     }
     // 여기까지 오면 기간이 비정상적으로 많은 것 — 이월 없이 이번 결산만 계산한다.
     const r = periodRaw(transactions, budgets, period);
-    const livingAvail = r.budgetObj.total + r.livingTopUp;
-    const incidentalAvail = r.budgetObj.incidental + r.incidentalTopUp;
+    const livingAvail = r.budgetObj.total + r.livingTopUp + r.livingAdjust;
+    const incidentalAvail = r.budgetObj.incidental + r.incidentalTopUp + r.incidentalAdjust;
     const livingBalance = Math.max(0, livingAvail - r.livingExpense);
     const incidentalBalance = Math.max(0, incidentalAvail - r.incidentalExpense);
     return { ...r, livingCarry: 0, incidentalCarry: 0, livingAvail, incidentalAvail,
         livingBalance, incidentalBalance,
+        livingRaw: livingAvail - r.livingExpense, incidentalRaw: incidentalAvail - r.incidentalExpense,
         livingOver: Math.max(0, r.livingExpense - livingAvail),
         incidentalOver: Math.max(0, r.incidentalExpense - incidentalAvail),
         liquidFunds: livingBalance + incidentalBalance };
@@ -938,7 +947,7 @@ function lastExpenseInfo(transactions) {
     let latest = "";
     const byOwner = {};
     for (const t of transactions || []) {
-        if (!t || t.type !== "expense" || typeof t.date !== "string" || !t.date)
+        if (!t || t.type !== "expense" || isAdjust(t) || typeof t.date !== "string" || !t.date)
             continue;
         if (t.date > latest)
             latest = t.date;
@@ -983,14 +992,16 @@ function LastRecordLine({ transactions, compact }) {
         !compact && stale && React.createElement("span", { style: { color: C.negative } }, "\u2014 \uADF8 \uB2E4\uC74C \uB0A0\uBD80\uD130 \uBC00\uB9B0 \uB0B4\uC5ED\uC744 \uC785\uB825\uD558\uC138\uC694")));
 }
 // 막대 아래 한 줄 + 초과 경고. 대시보드·생활비관리가 같은 것을 쓴다.
-function BudgetLine({ spent, budget, carry, topUp, over, small }) {
-    if (budget <= 0 && carry <= 0 && topUp <= 0)
+function BudgetLine({ spent, budget, carry, topUp, adjust = 0, over, small }) {
+    if (budget <= 0 && carry <= 0 && topUp <= 0 && !adjust)
         return null;
     const extras = [];
     if (carry > 0)
         extras.push(`+${formatWon(carry)} 이월`);
     if (topUp > 0)
         extras.push(`+${formatWon(topUp)} 입금`);
+    if (adjust)
+        extras.push(`${adjust > 0 ? "+" : "−"}${formatWon(Math.abs(adjust))} 잔고조정`);
     const size = small ? "text-[11px]" : "text-xs";
     return (React.createElement("div", { className: "mt-2" },
         React.createElement(BudgetBar, { spent: spent, budget: budget }),
@@ -2694,10 +2705,10 @@ function Dashboard({ transactions, savings, events, todos, budgets, totalSavings
     const prevPeriod = useMemo(() => shiftPeriod(period, -1, settleDay), [period, settleDay]);
     const periodTx = useMemo(() => txInPeriod(transactions, period), [transactions, period]);
     const prevTx = useMemo(() => txInPeriod(transactions, prevPeriod), [transactions, prevPeriod]);
-    const prevIncome = prevTx.filter((t) => t.type === "income").reduce((s, t) => s + Number(t.amount), 0);
-    const prevExpense = prevTx.filter((t) => t.type === "expense").reduce((s, t) => s + Number(t.amount), 0);
+    const prevIncome = prevTx.filter((t) => t.type === "income" && !isAdjust(t)).reduce((s, t) => s + Number(t.amount), 0);
+    const prevExpense = prevTx.filter(isRealExpense).reduce((s, t) => s + Number(t.amount), 0);
     const pb = useMemo(() => computePocketBalances(transactions, budgets, period), [transactions, budgets, period]);
-    const { budgetObj, livingExpense: livingExpenseOnly, incidentalExpense, livingTopUp, incidentalTopUp, livingCarry, incidentalCarry, livingOver, incidentalOver, livingBalance, incidentalBalance, liquidFunds } = pb;
+    const { budgetObj, livingExpense: livingExpenseOnly, incidentalExpense, livingTopUp, incidentalTopUp, livingCarry, incidentalCarry, livingOver, incidentalOver, livingBalance, incidentalBalance, liquidFunds, livingAdjust: dashLivingAdj, incidentalAdjust: dashIncAdj } = pb;
     const totalAssets = totalSavingsCurrent + liquidFunds;
     // 급여는 결산 시작 전에 들어오므로 직전 결산 기간에 받은 것을 이번 결산 급여로 본다.
     const salaryTx = useMemo(() => salaryForPeriod(transactions, period), [transactions, period]);
@@ -2708,7 +2719,7 @@ function Dashboard({ transactions, savings, events, todos, budgets, totalSavings
         return Object.entries(map).sort((a, b) => b[1] - a[1]);
     }, [salaryTx]);
     const catTotals = {};
-    periodTx.filter((t) => t.type === "expense").forEach((t) => { catTotals[t.category] = (catTotals[t.category] || 0) + Number(t.amount); });
+    periodTx.filter(isRealExpense).forEach((t) => { catTotals[t.category] = (catTotals[t.category] || 0) + Number(t.amount); });
     const topCats = Object.entries(catTotals).sort((a, b) => b[1] - a[1]).slice(0, 5);
     const maxCat = Math.max(1, ...topCats.map((c) => c[1]));
     const upcoming = useMemo(() => upcomingItems(events, KR_HOLIDAYS, new Date(), 60, 5), [events]);
@@ -2750,14 +2761,14 @@ function Dashboard({ transactions, savings, events, todos, budgets, totalSavings
                     " \uC794\uACE0"),
                 React.createElement("div", { className: "text-xl md:text-2xl font-semibold mt-1", style: { fontFamily: SERIF, color: livingOver > 0 ? C.negative : C.positive } },
                     React.createElement(AnimatedNumber, { value: livingBalance })),
-                React.createElement(BudgetLine, { small: true, spent: livingExpenseOnly, budget: budgetObj.total, carry: livingCarry, topUp: livingTopUp, over: livingOver })),
+                React.createElement(BudgetLine, { small: true, spent: livingExpenseOnly, budget: budgetObj.total, carry: livingCarry, topUp: livingTopUp, adjust: dashLivingAdj, over: livingOver })),
             React.createElement(Card, { lift: true, style: { borderColor: incidentalOver > 0 ? C.negative : C.border } },
                 React.createElement("div", { className: "text-xs md:text-sm", style: { color: C.muted } },
                     pn.incidental,
                     " \uC794\uACE0"),
                 React.createElement("div", { className: "text-xl md:text-2xl font-semibold mt-1", style: { fontFamily: SERIF, color: incidentalOver > 0 ? C.negative : C.accent } },
                     React.createElement(AnimatedNumber, { value: incidentalBalance })),
-                React.createElement(BudgetLine, { small: true, spent: incidentalExpense, budget: budgetObj.incidental, carry: incidentalCarry, topUp: incidentalTopUp, over: incidentalOver })),
+                React.createElement(BudgetLine, { small: true, spent: incidentalExpense, budget: budgetObj.incidental, carry: incidentalCarry, topUp: incidentalTopUp, adjust: dashIncAdj, over: incidentalOver })),
             React.createElement(Card, { lift: true },
                 React.createElement("div", { className: "text-xs md:text-sm", style: { color: C.muted } }, "\uC774\uBC88 \uACB0\uC0B0 \uAE09\uC5EC"),
                 React.createElement("div", { className: "text-xl md:text-2xl font-semibold mt-1", style: { fontFamily: SERIF, color: C.positive } },
@@ -3333,6 +3344,54 @@ function BudgetManageModal({ period, budgetObj, onSaveBudget, periodIncomeTx, ad
                 React.createElement("button", { onClick: onClose, className: "px-4 py-2 rounded-lg text-sm", style: { color: C.muted } }, "\uB2EB\uAE30"),
                 React.createElement(PrimaryBtn, { onClick: () => { onSaveBudget({ total: Number(total) || 0, incidental: Number(incidental) || 0 }); onClose(); } }, "\uC608\uC0B0 \uC800\uC7A5")))));
 }
+// 선택 목록에 없는 기존 값(잔고조정, 옛 가계부에서 온 카테고리 등)도 수정할 때 사라지지 않게 맨 앞에 붙인다.
+function withCurrent(list, cur) { return cur && !list.includes(cur) ? [cur, ...list] : list; }
+// ---------- 실제 잔고 맞추기 모달 ----------
+function BalanceAdjustModal({ livingNow, incidentalNow, livingRaw, incidentalRaw, onSave, onClose }) {
+    const pn = usePocketNames();
+    const [living, setLiving] = useState("");
+    const [incidental, setIncidental] = useState("");
+    const num = (v) => (v === "" || v == null ? null : Number(v));
+    const row = (label, now, raw, val, setVal) => {
+        const actual = num(val);
+        // 잔고는 0 밑으로 안 내려가 보이지만, 초과한 만큼(raw<0)도 메워야 실제 금액과 같아진다.
+        const diff = actual == null ? 0 : actual - raw;
+        return (React.createElement("div", { className: "p-3 rounded-xl", style: { background: "#FAF9F6", border: `1px solid ${C.border}` } },
+            React.createElement("div", { className: "flex items-center justify-between text-sm mb-2" },
+                React.createElement("span", { className: "font-medium" }, label),
+                React.createElement("span", { className: "text-xs", style: { color: C.muted } },
+                    "\uC571 \uC794\uACE0 ",
+                    formatWon(now))),
+            React.createElement(MoneyInput, { value: val, onChange: setVal, placeholder: "\uC2E4\uC81C \uD1B5\uC7A5 \uAE08\uC561" }),
+            actual != null && (React.createElement("div", { className: "text-xs mt-1.5", style: { color: diff === 0 ? C.muted : diff > 0 ? C.positive : C.negative } },
+                diff === 0 ? "이미 맞아요" : `${diff > 0 ? "+" : "−"}${formatWon(Math.abs(diff))} 조정됩니다`,
+                diff !== 0 && raw < 0 && React.createElement("span", { style: { color: C.muted } },
+                    " (\uC571 \uACC4\uC0B0\uC0C1 ",
+                    formatWon(-raw),
+                    " \uCD08\uACFC \uC0C1\uD0DC\uB77C \uADF8\uB9CC\uD07C \uD3EC\uD568)")))));
+    };
+    return (React.createElement("div", { className: "fixed inset-0 flex items-center justify-center p-4 z-20", style: { background: "rgba(24,26,32,0.5)" }, onMouseDown: (e) => { if (e.target === e.currentTarget)
+            onClose(); } },
+        React.createElement(Card, { style: { maxWidth: 460, maxHeight: "88vh", overflowY: "auto" }, className: "w-full relative fade-in-up" },
+            React.createElement("div", { className: "modal-topbar items-start mb-1", style: { background: C.surface, justifyContent: "space-between" } },
+                React.createElement("div", null,
+                    React.createElement("div", { className: "text-xs tracking-widest", style: { color: C.accent } }, "BALANCE"),
+                    React.createElement("h3", { className: "text-lg font-semibold", style: { fontFamily: SERIF } }, "\uC2E4\uC81C \uC794\uACE0 \uB9DE\uCD94\uAE30")),
+                React.createElement(IconBtn, { onClick: onClose },
+                    React.createElement(IconX, { size: 16 }))),
+            React.createElement("p", { className: "text-xs mt-2 mb-4 leading-relaxed", style: { color: C.muted } },
+                "\uC9C0\uAE08 \uD1B5\uC7A5\uC5D0 \uC2E4\uC81C\uB85C \uC788\uB294 \uAE08\uC561\uC744 \uB123\uC73C\uC138\uC694. \uCC28\uC561\uC740 \uC624\uB298 \uB0A0\uC9DC ",
+                React.createElement("b", null, "\uC794\uACE0\uC870\uC815"),
+                "\uC73C\uB85C \uAE30\uB85D\uB418\uACE0, \uC9C0\uCD9C\u00B7\uCE74\uD14C\uACE0\uB9AC \uD1B5\uACC4\uC5D0\uB294 \uB4E4\uC5B4\uAC00\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uBE48\uCE78\uC740 \uADF8\uB300\uB85C \uB461\uB2C8\uB2E4."),
+            React.createElement("div", { className: "flex flex-col gap-3" },
+                row(`${pn.living} 통장`, livingNow, livingRaw, living, setLiving),
+                row(`${pn.incidental} 통장`, incidentalNow, incidentalRaw, incidental, setIncidental)),
+            React.createElement("div", { className: "mt-5 flex justify-end gap-2" },
+                React.createElement("button", { onClick: onClose, className: "px-4 py-2 rounded-lg text-sm", style: { color: C.muted } }, "\uCDE8\uC18C"),
+                React.createElement(PrimaryBtn, { onClick: () => onSave(num(living), num(incidental)), disabled: num(living) == null && num(incidental) == null },
+                    React.createElement(IconCheck, { size: 14 }),
+                    " \uB9DE\uCD94\uAE30")))));
+}
 // ---------- 카드 내역 일괄 검토 모달 ----------
 function BatchReviewModal({ items, onConfirm, onClose }) {
     const pn = usePocketNames();
@@ -3423,6 +3482,7 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
     // 설정에서 결산 시작일을 바꾸면 지금 보고 있는 기간도 새 기준으로 다시 잡는다.
     useEffect(() => { setPeriod(getCurrentPeriod(new Date(), settleDay)); }, [settleDay]);
     const [showBudgetModal, setShowBudgetModal] = useState(false);
+    const [showAdjustModal, setShowAdjustModal] = useState(false);
     const empty = { date: todayStr(), type: "expense", pocket: "living", category: EXPENSE_CATS[0], amount: "", memo: "", owner: "" };
     const [form, setForm] = useState(empty);
     const [editingTxId, setEditingTxId] = useState(null);
@@ -3640,9 +3700,28 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
     const periodTopUpTx = useMemo(() => periodTx.filter(isPocketTopUp), [periodTx]);
     const periodIncomeTx = useMemo(() => [...periodSalaryTx, ...periodTopUpTx].sort((a, b) => b.date.localeCompare(a.date)), [periodSalaryTx, periodTopUpTx]);
     const income = periodIncomeTx.reduce((s, t) => s + Number(t.amount), 0);
-    const expense = periodTx.filter((t) => t.type === "expense").reduce((s, t) => s + Number(t.amount), 0);
+    const expense = periodTx.filter(isRealExpense).reduce((s, t) => s + Number(t.amount), 0);
     const pb = useMemo(() => computePocketBalances(transactions, budgets, period), [transactions, budgets, period]);
-    const { budgetObj, livingExpense, incidentalExpense, livingTopUp, incidentalTopUp, livingCarry, incidentalCarry, livingOver, incidentalOver } = pb;
+    const { budgetObj, livingExpense, incidentalExpense, livingTopUp, incidentalTopUp, livingCarry, incidentalCarry, livingOver, incidentalOver, livingAdjust, incidentalAdjust } = pb;
+    const isCurrentPeriod = periodKey(period) === periodKey(getCurrentPeriod(new Date(), settleDay));
+    const saveAdjust = (actualLiving, actualIncidental) => {
+        // 차액 = 실제 통장 - 지금 계산(0 밑으로 자르기 전 값). 이만큼을 오늘 날짜로 넣으면 잔고가 실제 금액과 같아진다.
+        const today = todayStr();
+        const txs = [];
+        const add = (pocket, actual, raw) => {
+            if (actual == null)
+                return;
+            const diff = Math.round(actual - raw);
+            if (!diff)
+                return;
+            txs.push({ date: today, type: diff > 0 ? "income" : "expense", pocket, category: ADJUST_CAT,
+                amount: Math.abs(diff), owner: "", memo: `실제 통장 ${formatWon(actual)}에 맞춤` });
+        };
+        add("living", actualLiving, pb.livingRaw);
+        add("incidental", actualIncidental, pb.incidentalRaw);
+        if (txs.length)
+            addTransactions(txs);
+    };
     const remaining = pb.livingBalance;
     const incidentalRemaining = pb.incidentalBalance;
     const chartData = EXPENSE_CATS.map((cat) => ({ name: cat, value: periodTx.filter((t) => t.type === "expense" && t.category === cat).reduce((s, t) => s + Number(t.amount), 0) })).filter((d) => d.value > 0);
@@ -3661,24 +3740,28 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
                         " \uACB0\uC0B0"),
                     React.createElement(IconBtn, { onClick: () => setPeriod(shiftPeriod(period, 1, settleDay)), title: "\uB2E4\uC74C \uACB0\uC0B0" },
                         React.createElement(IconChevronRight, { size: 16 }))),
-                React.createElement("button", { onClick: () => setShowBudgetModal(true), className: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium", style: { background: C.accentSoft, color: C.accentDeep } },
-                    React.createElement(IconSettings, { size: 13 }),
-                    " \uC774\uBC88\uB2EC \uC608\uC0B0\uAD00\uB9AC")),
+                React.createElement("div", { className: "flex items-center gap-2 flex-wrap" },
+                    isCurrentPeriod && (React.createElement("button", { onClick: () => setShowAdjustModal(true), className: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium", style: { background: "#EFEAE0", color: C.inkSoft } },
+                        React.createElement(IconCheck, { size: 13 }),
+                        " \uC2E4\uC81C \uC794\uACE0 \uB9DE\uCD94\uAE30")),
+                    React.createElement("button", { onClick: () => setShowBudgetModal(true), className: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium", style: { background: C.accentSoft, color: C.accentDeep } },
+                        React.createElement(IconSettings, { size: 13 }),
+                        " \uC774\uBC88\uB2EC \uC608\uC0B0\uAD00\uB9AC"))),
             React.createElement("div", { className: "grid sm:grid-cols-2 gap-5" },
                 React.createElement("div", null,
                     React.createElement("div", { className: "text-xs md:text-sm", style: { color: C.muted } },
                         pn.living,
                         " \uC794\uACE0"),
                     React.createElement("div", { className: "text-2xl md:text-3xl font-semibold mt-1", style: { fontFamily: SERIF, color: livingOver > 0 ? C.negative : C.positive } }, formatWon(remaining)),
-                    React.createElement(BudgetLine, { spent: livingExpense, budget: budgetObj.total, carry: livingCarry, topUp: livingTopUp, over: livingOver }),
-                    budgetObj.total === 0 && livingCarry === 0 && livingTopUp === 0 && React.createElement("div", { className: "text-xs mt-2", style: { color: C.muted } }, "\uC608\uC0B0\uC774 \uC124\uC815\uB418\uC9C0 \uC54A\uC558\uC5B4\uC694.")),
+                    React.createElement(BudgetLine, { spent: livingExpense, budget: budgetObj.total, carry: livingCarry, topUp: livingTopUp, adjust: livingAdjust, over: livingOver }),
+                    budgetObj.total === 0 && livingCarry === 0 && livingTopUp === 0 && !livingAdjust && React.createElement("div", { className: "text-xs mt-2", style: { color: C.muted } }, "\uC608\uC0B0\uC774 \uC124\uC815\uB418\uC9C0 \uC54A\uC558\uC5B4\uC694.")),
                 React.createElement("div", null,
                     React.createElement("div", { className: "text-xs md:text-sm", style: { color: C.muted } },
                         pn.incidental,
                         " \uC794\uACE0"),
                     React.createElement("div", { className: "text-2xl md:text-3xl font-semibold mt-1", style: { fontFamily: SERIF, color: incidentalOver > 0 ? C.negative : C.accent } }, formatWon(incidentalRemaining)),
-                    React.createElement(BudgetLine, { spent: incidentalExpense, budget: budgetObj.incidental, carry: incidentalCarry, topUp: incidentalTopUp, over: incidentalOver }),
-                    budgetObj.incidental === 0 && incidentalCarry === 0 && incidentalTopUp === 0 && React.createElement("div", { className: "text-xs mt-2", style: { color: C.muted } }, "\uC608\uC0B0\uC774 \uC124\uC815\uB418\uC9C0 \uC54A\uC558\uC5B4\uC694.")))),
+                    React.createElement(BudgetLine, { spent: incidentalExpense, budget: budgetObj.incidental, carry: incidentalCarry, topUp: incidentalTopUp, adjust: incidentalAdjust, over: incidentalOver }),
+                    budgetObj.incidental === 0 && incidentalCarry === 0 && incidentalTopUp === 0 && !incidentalAdjust && React.createElement("div", { className: "text-xs mt-2", style: { color: C.muted } }, "\uC608\uC0B0\uC774 \uC124\uC815\uB418\uC9C0 \uC54A\uC558\uC5B4\uC694.")))),
         periodSalaryTx.length > 0 && (React.createElement(Card, null,
             React.createElement(SectionTitle, null, "\uC774\uBC88 \uACB0\uC0B0 \uAE09\uC5EC \uB0B4\uC5ED"),
             React.createElement("p", { className: "text-xs mb-2", style: { color: C.muted } },
@@ -3744,7 +3827,7 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
                         React.createElement("option", { value: "expense" }, "\uC9C0\uCD9C"),
                         React.createElement("option", { value: "income" }, "\uC218\uC785"))),
                 React.createElement(Field, { label: "\uCE74\uD14C\uACE0\uB9AC" },
-                    React.createElement(SelectInput, { value: form.category, onChange: (e) => setForm({ ...form, category: e.target.value }) }, (form.type === "income" ? INCOME_CATS : EXPENSE_CATS).map((c) => React.createElement("option", { key: c }, c)))),
+                    React.createElement(SelectInput, { value: form.category, onChange: (e) => setForm({ ...form, category: e.target.value }) }, withCurrent(form.type === "income" ? INCOME_CATS : EXPENSE_CATS, form.category).map((c) => React.createElement("option", { key: c }, c)))),
                 React.createElement(Field, { label: "\uAE08\uC561" },
                     React.createElement(MoneyInput, { required: true, value: form.amount, onChange: (v) => setForm({ ...form, amount: v }), placeholder: "0" })),
                 React.createElement(Field, { label: "\uBC1B\uB294/\uC4F0\uB294 \uC0AC\uB78C(\uC120\uD0DD)" },
@@ -3775,7 +3858,7 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
                 return (React.createElement("div", { key: t.id, className: "flex items-center justify-between py-2.5", style: { borderBottom: `1px solid ${C.border}`, background: editingTxId === t.id ? C.accentSoft : "transparent" } },
                     React.createElement("div", { className: "flex items-center gap-2 min-w-0 flex-wrap" },
                         React.createElement("div", { className: "text-xs shrink-0", style: { color: C.muted, width: 44 } }, t.date?.slice(5)),
-                        React.createElement("div", { className: "text-xs px-2 py-0.5 rounded-md shrink-0", style: { background: t.type === "income" ? C.positiveSoft : C.negativeSoft, color: t.type === "income" ? C.positive : C.negative } }, t.category),
+                        React.createElement("div", { className: "text-xs px-2 py-0.5 rounded-md shrink-0", style: isAdjust(t) ? { background: "#EFEAE0", color: C.inkSoft } : { background: t.type === "income" ? C.positiveSoft : C.negativeSoft, color: t.type === "income" ? C.positive : C.negative } }, t.category),
                         pocket === "incidental" && React.createElement("div", { className: "text-xs px-2 py-0.5 rounded-md shrink-0 font-medium", style: { background: C.accentSoft, color: C.accentDeep } }, "\uD488\uC704\uC720\uC9C0\uBE44"),
                         t.owner && React.createElement("div", { className: "text-xs px-2 py-0.5 rounded-md shrink-0", style: { border: `1px solid ${C.border}`, color: C.inkSoft } }, t.owner),
                         React.createElement("div", { className: "text-sm truncate", style: { color: C.muted } }, t.memo)),
@@ -3788,6 +3871,7 @@ function ExpensesTab({ transactions, addTransaction, addTransactions, deleteTran
                         React.createElement(IconBtn, { onClick: () => deleteTransaction(t.id), title: "\uC0AD\uC81C", danger: true },
                             React.createElement(IconTrash, { size: 14 })))));
             })))),
+        showAdjustModal && React.createElement(BalanceAdjustModal, { livingNow: pb.livingBalance, incidentalNow: pb.incidentalBalance, livingRaw: pb.livingRaw, incidentalRaw: pb.incidentalRaw, onSave: (l, i) => { saveAdjust(l, i); setShowAdjustModal(false); }, onClose: () => setShowAdjustModal(false) }),
         showBudgetModal && React.createElement(BudgetManageModal, { period: period, budgetObj: budgetObj, onSaveBudget: (obj) => setBudgetForPeriod(period, obj), periodIncomeTx: periodIncomeTx, addTransaction: addTransaction, deleteTransaction: deleteTransaction, onClose: () => setShowBudgetModal(false) }),
         batchItems && React.createElement(BatchReviewModal, { items: batchItems, onConfirm: (txs) => { addTransactions(txs); setBatchItems(null); }, onClose: () => setBatchItems(null) })));
 }
