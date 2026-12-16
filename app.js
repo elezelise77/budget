@@ -14,7 +14,7 @@ const GEMINI_MODEL = "gemini-3.6-flash";
 // 휴대폰용 웹 주소. 빌드할 때 app.config.json 의 mobileWebUrl 값이 여기에 들어간다.
 // (소스를 직접 고칠 필요 없이 app.config.json 만 수정하면 된다.)
 const MOBILE_WEB_URL = "https://elezelise77.github.io/budget/";
-const APP_VERSION = "1.8.0"; // 빌드할 때 package.json 의 version 이 들어간다
+const APP_VERSION = "1.9.1"; // 빌드할 때 package.json 의 version 이 들어간다
 function mobileLink(pairCode) {
     if (!MOBILE_WEB_URL)
         return "";
@@ -118,12 +118,111 @@ function computeSavingsValue(s) {
     if (s.type === "투자")
         return Number(s.currentValue || 0);
     const principal = Number(s.principal || 0), deposit = Number(s.monthlyDeposit || 0);
+    const now = new Date();
+    // 통장 캡처 등으로 실제 잔액을 확인한 적이 있으면 그 날의 잔액에서 이어서 계산한다.
+    if (s.balanceAsOf && s.currentBalance !== "" && s.currentBalance != null) {
+        const base = Number(s.currentBalance) || 0;
+        const end = s.targetDate && new Date(s.targetDate) <= now ? s.targetDate : now;
+        return base + deposit * monthsElapsed(s.balanceAsOf, end);
+    }
     if (!s.startDate)
         return principal;
-    const now = new Date();
     const matured = s.targetDate && new Date(s.targetDate) <= now;
     const months = matured ? monthsElapsed(s.startDate, s.targetDate) : monthsElapsed(s.startDate, now);
     return principal + deposit * months;
+}
+// ---------- 통장 캡처 일괄 등록: 기존 상품과 맞춰보기 ----------
+// 계좌번호 끝 4자리가 같으면 같은 상품. 번호가 없거나 가려져 있으면 이름(공백·괄호 무시)으로 맞춘다.
+function acctTail(n) { const d = String(n || "").replace(/[^0-9]/g, ""); return d.length >= 4 ? d.slice(-4) : ""; }
+function normProductName(n) { return String(n || "").toLowerCase().replace(/[\s()\[\]·._\-]/g, ""); }
+function findSavingMatch(item, savings, used) {
+    const tail = acctTail(item.accountNumber);
+    if (tail) {
+        const byNo = savings.find((s) => !used.has(s.id) && acctTail(s.accountNumber) === tail);
+        if (byNo)
+            return byNo;
+    }
+    const nm = normProductName(item.name);
+    if (!nm)
+        return null;
+    // 이름이 한쪽에 포함되는 경우(ISA ↔ ISA 중개형)는 투자/예적금 종류가 같을 때만 같은 상품으로 본다.
+    const sameKind = (s) => (s.type === "투자") === (normImportKind(item.kind) === "투자");
+    return savings.find((s) => !used.has(s.id) && normProductName(s.name) === nm)
+        || savings.find((s) => { const sn = normProductName(s.name); return !used.has(s.id) && sameKind(s) && Math.min(sn.length, nm.length) >= 3 && (sn.includes(nm) || nm.includes(sn)); })
+        || null;
+}
+function normImportKind(k, bank) {
+    const t = String(k || "");
+    if (/투자|증권|주식|펀드|isa|연금저축|etf|cma|위탁|종합/i.test(t))
+        return "투자";
+    // 증권사 앱 계좌(미래에셋 '종합' 등)는 예금·적금이라고 적혀 있지 않으면 투자로 본다.
+    if (/증권|투자|자산운용/.test(String(bank || "")) && !/예금|적금/.test(t))
+        return "투자";
+    if (/적금/.test(t))
+        return "적금";
+    if (/예금|정기/.test(t))
+        return "예금";
+    return "입출금";
+}
+function normYmd(v) {
+    const m = String(v || "").match(/(\d{4})[.\-/년\s]*(\d{1,2})[.\-/월\s]*(\d{1,2})/);
+    return m ? `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}` : "";
+}
+function toWon(v) { if (v == null || v === "")
+    return null; const n = Number(String(v).replace(/[^0-9.\-]/g, "")); return Number.isFinite(n) ? Math.round(n) : null; }
+// AI 가 읽은 목록 → 화면에 보여줄 행. status: same(같음, 건너뜀) / changed(다름) / new(새 상품)
+function planSavingsImport(rawItems, savings) {
+    const used = new Set();
+    const seen = new Set();
+    const rows = [];
+    for (const raw of rawItems || []) {
+        if (!raw || typeof raw !== "object")
+            continue;
+        const item = {
+            name: String(raw.name || "").trim(), bank: String(raw.bank || "").trim(),
+            accountNumber: String(raw.accountNumber || "").trim(), kind: normImportKind(raw.kind || raw.type, raw.bank),
+            balance: toWon(raw.balance), maturityDate: normYmd(raw.maturityDate), startDate: normYmd(raw.startDate),
+            monthlyDeposit: toWon(raw.monthlyDeposit), owner: String(raw.owner || "").trim(),
+            profit: toWon(raw.profit), // 평가손익 (투자). 원금 = 평가금액 - 평가손익
+        };
+        if (!item.name && !item.accountNumber)
+            continue;
+        // '종합', 'CMA' 처럼 이름이 짧으면 어느 회사 것인지 알 수 있게 앞에 회사 이름을 붙인다.
+        const bankShort = item.bank.replace(/(증권|은행|투자증권|저축은행)$/, "");
+        if (item.bank && item.name.length <= 4 && !(bankShort && item.name.includes(bankShort)))
+            item.name = `${item.bank} ${item.name}`.trim();
+        // 사진 여러 장에 같은 계좌가 겹쳐 찍힌 경우 한 번만
+        const key = (acctTail(item.accountNumber) || normProductName(item.name)) + "|" + item.balance;
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        const ex = findSavingMatch(item, savings, used);
+        if (!ex) {
+            rows.push({ status: "new", item });
+            continue;
+        }
+        used.add(ex.id);
+        const isInvest = ex.type === "투자";
+        const appBalance = Math.round(computeSavingsValue(ex));
+        const balanceChanged = item.balance != null && item.balance !== appBalance;
+        const appMaturity = isInvest ? "" : (ex.targetDate || "");
+        const maturityChanged = !isInvest && !!item.maturityDate && item.maturityDate !== appMaturity;
+        rows.push({ status: balanceChanged || maturityChanged ? "changed" : "same", item, existing: ex,
+            appBalance, appMaturity, balanceChanged, maturityChanged });
+    }
+    return rows;
+}
+function buildSavingsPrompt(today) {
+    return '이 이미지는 한국 은행/증권 앱의 계좌 목록 또는 계좌 상세 화면이며, 사용자 본인의 자산 관리를 위한 개인 데이터입니다. 화면에 보이는 계좌를 빠짐없이 추출하세요.\n\n' +
+        '다음 JSON 배열 형식으로만 응답하세요. 설명이나 마크다운 없이 순수 JSON 배열만 출력합니다.\n' +
+        '[{"name":"상품명 또는 계좌 이름","bank":"은행/증권사","accountNumber":"화면에 보이는 계좌번호 그대로(가려진 *도 그대로), 없으면 빈 문자열","kind":"예금|적금|투자|입출금 중 하나","balance":현재잔액숫자,"profit":평가손익숫자 또는 null,"maturityDate":"YYYY-MM-DD 또는 null","startDate":"YYYY-MM-DD 또는 null","monthlyDeposit":월납입액숫자 또는 null,"owner":"예금주 이름 또는 null"}]\n\n' +
+        '규칙:\n' +
+        '- kind: 정기예금·예치금은 예금, 정기적금·자유적금·청약은 적금, 증권·주식·펀드·ISA·연금저축은 투자, 그 외 일반 통장은 입출금.\n' +
+        '- balance: 콤마와 "원"을 뺀 정수. 평가금액과 원금이 같이 보이면 평가금액(현재 금액)을 사용하세요.\n' +
+        '- 만기일·가입일이 "2027.03.15"처럼 보이면 YYYY-MM-DD 로 바꾸세요. 보이지 않으면 null. 오늘은 ' + today + ' 입니다.\n' +
+        '- 증권사 앱(미래에셋 MY자산 등): 계좌마다 한 줄씩. "종합", "ISA(중개형)", "연금저축" 같은 계좌 이름을 name 으로, 큰 금액을 balance 로, 그 아래 +/- 붙은 금액을 profit(평가손익, 부호 유지, % 는 제외) 으로 넣고 kind 는 투자. bank 는 증권사 이름(예: 미래에셋증권).\n' +
+        '- 화면 맨 위의 총자산 합계, 오늘의 수익은 계좌가 아니므로 넣지 마세요.\n' +
+        '- 대출, 카드, 포인트는 제외하세요.';
 }
 // ---------- 결산 기간 ----------
 // 기본은 매월 16일 ~ 다음달 15일. 카드 명세서 주기가 집집마다 달라서 설정에서 시작일을 바꿀 수 있다.
@@ -2521,7 +2620,7 @@ function MainApp({ cfg, onChangeServer, onSaveGeminiKey }) {
                                     " \uC9C0\uAE08\uB3C4 \uC4F8 \uC218 \uC788\uC9C0\uB9CC \uB3D9\uAE30\uD654\uAC00 \uB290\uB9AC\uACE0 \uC800\uC7A5 \uC2E4\uD328\uAC00 \uC0DD\uAE38 \uC218 \uC788\uC5B4\uC694."),
                                 React.createElement("button", { onClick: () => setShowUpdate(true), className: "px-3 py-2 rounded-lg text-sm font-medium shrink-0", style: { background: C.accent, color: "#fff" } }, "3\uBD84\uB9CC\uC5D0 \uC5C5\uB370\uC774\uD2B8\uD558\uAE30"))),
                             tab === "dashboard" && React.createElement(Dashboard, { transactions: transactions, savings: savings, events: events, todos: todos, budgets: budgets, totalSavingsCurrent: totalSavingsCurrent }),
-                            tab === "savings" && React.createElement(SavingsInvestTab, { savings: savings, setSavings: setSavings, accounts: accounts }),
+                            tab === "savings" && React.createElement(SavingsInvestTab, { savings: savings, setSavings: setSavings, accounts: accounts, cfg: cfg, onOpenSettings: () => setShowGemini(true) }),
                             tab === "insurance" && React.createElement(FixedCostsTab, { insurances: insurances, setInsurances: setInsurances, fixedExpenses: fixedExpenses, setFixedExpenses: setFixedExpenses, accounts: accounts }),
                             tab === "expenses" && React.createElement(ExpensesTab, { transactions: transactions, addTransaction: addTransaction, addTransactions: addTransactions, deleteTransaction: deleteTransaction, updateTransaction: updateTransaction, cfg: cfg, onOpenSettings: () => setShowGemini(true), budgets: budgets, setBudgetForPeriod: setBudgetForPeriod }),
                             tab === "calendar" && React.createElement(CalendarTab, { events: events, setEvents: setEvents }),
@@ -2831,10 +2930,10 @@ function Dashboard({ transactions, savings, events, todos, budgets, totalSavings
 function SavingsSection({ items, setSavings, accounts }) {
     const [open, setOpen] = useState(false);
     const [editId, setEditId] = useState(null);
-    const empty = { name: "", type: "적금", principal: "", monthlyDeposit: "", startDate: "", targetDate: "", accountNumber: "", owner: "", fromAccountId: "" };
+    const empty = { name: "", type: "적금", principal: "", monthlyDeposit: "", startDate: "", targetDate: "", accountNumber: "", owner: "", fromAccountId: "", currentBalance: "", balanceAsOf: "" };
     const [form, setForm] = useState(empty);
     const startAdd = () => { setForm(empty); setEditId(null); setOpen(true); };
-    const startEdit = (item) => { setForm({ ...empty, ...item }); setEditId(item.id); setOpen(true); };
+    const startEdit = (item) => { setForm({ ...empty, ...item, currentBalance: item.currentBalance == null ? "" : String(item.currentBalance) }); setEditId(item.id); setOpen(true); };
     const remove = (id) => { if (window.confirm("삭제할까요?"))
         setSavings((prev) => prev.filter((s) => s.id !== id)); };
     const submit = (e) => {
@@ -2842,6 +2941,11 @@ function SavingsSection({ items, setSavings, accounts }) {
         if (!form.name)
             return;
         const payload = { ...form };
+        // 잔액을 새로 넣었는데 확인일이 비어 있으면 오늘로, 잔액을 지우면 확인일도 지운다.
+        if (payload.currentBalance === "" || payload.currentBalance == null)
+            payload.balanceAsOf = "";
+        else if (!payload.balanceAsOf)
+            payload.balanceAsOf = todayStr();
         if (form.type !== "적금")
             payload.fromAccountId = "";
         if (editId)
@@ -2889,6 +2993,10 @@ function SavingsSection({ items, setSavings, accounts }) {
                     React.createElement(MoneyInput, { required: true, value: form.principal, onChange: (v) => setForm({ ...form, principal: v }) })),
                 React.createElement(Field, { label: "\uC6D4 \uB0A9\uC785\uC561(\uC120\uD0DD)" },
                     React.createElement(MoneyInput, { value: form.monthlyDeposit, onChange: (v) => setForm({ ...form, monthlyDeposit: v }) })),
+                React.createElement(Field, { label: "\uD1B5\uC7A5 \uC2E4\uC81C \uC794\uC561(\uC120\uD0DD)" },
+                    React.createElement(MoneyInput, { value: form.currentBalance, onChange: (v) => setForm({ ...form, currentBalance: v }), placeholder: "\uBE44\uC6B0\uBA74 \uC6D0\uAE08+\uB0A9\uC785\uC561\uC73C\uB85C \uACC4\uC0B0" })),
+                React.createElement(Field, { label: "\uC794\uC561 \uD655\uC778\uC77C(\uC120\uD0DD)" },
+                    React.createElement(DateInput, { value: form.balanceAsOf, onChange: (v) => setForm({ ...form, balanceAsOf: v }) })),
                 form.type === "적금" && (React.createElement(Field, { label: "\uCD9C\uBC1C \uACC4\uC88C(\uC120\uD0DD)" },
                     React.createElement(SelectInput, { value: form.fromAccountId, onChange: (e) => setForm({ ...form, fromAccountId: e.target.value }) },
                         React.createElement("option", { value: "" }, "\uC120\uD0DD \uC548 \uD568"),
@@ -2936,6 +3044,9 @@ function SavingsSection({ items, setSavings, accounts }) {
                 s.targetDate && React.createElement("div", { className: "text-xs mt-2", style: { color: C.muted } },
                     "\uBAA9\uD45C\uC77C ",
                     s.targetDate),
+                s.balanceAsOf && React.createElement("div", { className: "text-xs mt-0.5", style: { color: C.muted } },
+                    "\uD1B5\uC7A5 \uC794\uC561 \uD655\uC778 ",
+                    s.balanceAsOf),
                 s.monthlyDeposit && React.createElement("div", { className: "text-xs mt-0.5", style: { color: C.muted } },
                     "\uC6D4 ",
                     formatWon(s.monthlyDeposit),
@@ -3034,12 +3145,308 @@ function InvestSection({ items, setSavings }) {
                     s.startDate)));
         })))));
 }
+// ---------- 통장 캡처로 한번에 등록 ----------
+function SavingsImportPanel({ savings, setSavings, cfg, onOpenSettings }) {
+    const [busy, setBusy] = useState(false);
+    const [stage, setStage] = useState(null);
+    const [startedAt, setStartedAt] = useState(0);
+    const [count, setCount] = useState(null);
+    const [error, setError] = useState(null);
+    const [rows, setRows] = useState(null);
+    const [dragOver, setDragOver] = useState(false);
+    const [doneMsg, setDoneMsg] = useState(null);
+    const inputRef = useRef(null);
+    const run = async (files) => {
+        const list = Array.from(files || []).filter((f) => f && /^image\//.test(f.type));
+        if (list.length === 0 || busy)
+            return;
+        if (!cfg.geminiKey) {
+            setError("설정(⚙)에서 Gemini API 키를 먼저 입력해주세요.");
+            return;
+        }
+        setBusy(true);
+        setError(null);
+        setDoneMsg(null);
+        setCount({ done: 0, total: list.length });
+        setStartedAt(Date.now());
+        const all = [], failed = [];
+        try {
+            for (let i = 0; i < list.length; i++) {
+                const nth = list.length > 1 ? ` (${i + 1}/${list.length}장)` : "";
+                const tag = `통장 ${i + 1}/${list.length}` + (list[i].name ? ` (${list[i].name})` : "");
+                const stageFn = (n, alt) => setStage(n === -1 ? `다른 모델(${alt})로 다시 시도하는 중${nth}` : n === 0 ? `AI 가 통장을 읽는 중${nth}` : `다시 시도하는 중${nth} (${n + 1}/4)`);
+                const readOnce = async (maxDim, quality, label) => {
+                    const { base64, mimeType } = await fileToResizedBase64(list[i], maxDim, quality);
+                    const raw = await callGeminiWithRetry(cfg.geminiKey, GEMINI_MODEL, buildSavingsPrompt(todayStr()), base64, mimeType, stageFn, tag + label);
+                    const arr = JSON.parse(extractJsonFromText(raw, "[", "]"));
+                    return Array.isArray(arr) ? arr : [arr];
+                };
+                try {
+                    setStage(`AI 가 통장을 읽는 중${nth}`);
+                    let arr;
+                    try {
+                        arr = await readOnce(1800, 0.85, "");
+                    }
+                    catch (err) {
+                        if (!isTimeoutError(err))
+                            throw err;
+                        setStage(`사진을 작게 줄여서 다시 읽는 중${nth}`);
+                        arr = await readOnce(1280, 0.72, " · 축소");
+                    }
+                    all.push(...arr);
+                }
+                catch (err) {
+                    failed.push(`${i + 1}번째 사진: ${isTimeoutError(err) ? "응답 시간 초과" : err.message}`);
+                }
+                setCount({ done: i + 1, total: list.length });
+            }
+            const plan = planSavingsImport(all, savings);
+            if (plan.length === 0)
+                throw new Error(failed.length ? failed.join("\n") : "사진에서 계좌를 찾지 못했어요.");
+            if (failed.length)
+                setError("일부 사진을 읽지 못했어요\n" + failed.join("\n"));
+            setRows(plan);
+        }
+        catch (err) {
+            setError("통장 인식 실패: " + err.message);
+        }
+        finally {
+            setBusy(false);
+            setStage(null);
+            setCount(null);
+            if (inputRef.current)
+                inputRef.current.value = "";
+        }
+    };
+    // 이 화면에 있을 때 Ctrl+V 로 캡처 붙여넣기
+    useEffect(() => {
+        const onPaste = (e) => {
+            if (rows)
+                return;
+            const t = e.target;
+            if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable))
+                return;
+            const files = [];
+            for (const it of (e.clipboardData && e.clipboardData.items) || []) {
+                if (it.kind === "file" && /^image\//.test(it.type)) {
+                    const f = it.getAsFile();
+                    if (f)
+                        files.push(f);
+                }
+            }
+            if (!files.length)
+                return;
+            e.preventDefault();
+            run(files);
+        };
+        window.addEventListener("paste", onPaste);
+        return () => window.removeEventListener("paste", onPaste);
+    });
+    const pasteFromClipboard = async () => {
+        setError(null);
+        try {
+            if (IS_DESKTOP && DESKTOP.readClipboardImage) {
+                const dataUrl = await DESKTOP.readClipboardImage();
+                const f = dataUrl && dataUrlToFile(dataUrl, "clipboard.png");
+                if (f) {
+                    run([f]);
+                    return;
+                }
+            }
+            setError("클립보드에 그림이 없어요. 화면을 캡처(Win+Shift+S)한 뒤 다시 눌러주세요.");
+        }
+        catch (e) {
+            setError("붙여넣기 실패: " + e.message);
+        }
+    };
+    const apply = (picked) => {
+        const today = todayStr();
+        setSavings((prev) => {
+            let next = prev.map((s) => {
+                const r = picked.find((x) => x.existing && x.existing.id === s.id);
+                if (!r)
+                    return s;
+                const patch = {};
+                if (r.useBalance && r.newBalance != null) {
+                    if (s.type === "투자") {
+                        patch.currentValue = String(r.newBalance);
+                        if (r.item.profit != null)
+                            patch.principal = String(r.newBalance - r.item.profit);
+                    }
+                    else {
+                        patch.currentBalance = String(r.newBalance);
+                        patch.balanceAsOf = today;
+                    }
+                }
+                if (r.useMaturity && r.newMaturity)
+                    patch.targetDate = r.newMaturity;
+                // 앱에 계좌번호가 비어 있으면 캡처에서 읽은 번호로 채워 다음부터 번호로 정확히 맞춘다.
+                if (!s.accountNumber && r.item.accountNumber && !/\*/.test(r.item.accountNumber))
+                    patch.accountNumber = r.item.accountNumber;
+                return { ...s, ...patch };
+            });
+            const fresh = picked.filter((x) => !x.existing).map((x) => {
+                const it = x.item, bal = x.newBalance != null ? String(x.newBalance) : "";
+                if (x.kind === "투자")
+                    return { id: uid(), type: "투자", name: x.name, owner: x.owner, accountNumber: it.accountNumber, startDate: it.startDate,
+                        principal: x.newBalance != null && it.profit != null ? String(x.newBalance - it.profit) : "", currentValue: bal, holdings: "" };
+                return { id: uid(), type: x.kind, name: x.name, owner: x.owner, accountNumber: it.accountNumber, startDate: it.startDate,
+                    targetDate: x.newMaturity || "", principal: bal, monthlyDeposit: it.monthlyDeposit != null ? String(it.monthlyDeposit) : "",
+                    currentBalance: bal, balanceAsOf: bal ? today : "", fromAccountId: "" };
+            });
+            return [...fresh, ...next];
+        });
+        setRows(null);
+        setDoneMsg(`등록 완료 — 새 상품 ${picked.filter((x) => !x.existing).length}개, 수정 ${picked.filter((x) => x.existing).length}개`);
+    };
+    return (React.createElement(Card, null,
+        React.createElement("div", { className: "flex items-center gap-3 flex-wrap rounded-xl transition-all duration-150", onDragOver: (e) => { e.preventDefault(); if (!dragOver)
+                setDragOver(true); }, onDragLeave: (e) => { if (e.currentTarget === e.target)
+                setDragOver(false); }, onDrop: (e) => { e.preventDefault(); setDragOver(false); run(e.dataTransfer && e.dataTransfer.files); }, style: { outline: dragOver ? `2px dashed ${C.accent}` : "none", outlineOffset: 6, background: dragOver ? C.accentSoft : "transparent" } },
+            React.createElement("label", { className: "inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium cursor-pointer transition-all duration-150 hover:opacity-90", style: { background: C.accentSoft, color: C.accentDeep, opacity: busy ? 0.5 : 1 } },
+                React.createElement(IconCamera, { size: 16 }),
+                " \uD1B5\uC7A5 \uCEA1\uCC98\uB85C \uD55C\uBC88\uC5D0 \uB4F1\uB85D",
+                React.createElement("input", { ref: inputRef, type: "file", accept: "image/*", multiple: true, onChange: (e) => run(e.target.files), style: { display: "none" }, disabled: busy })),
+            IS_DESKTOP && (React.createElement("button", { onClick: pasteFromClipboard, disabled: busy, className: "inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all duration-150 hover:opacity-90", style: { background: "#EFEAE0", color: C.inkSoft, opacity: busy ? 0.5 : 1 } },
+                React.createElement(IconClipboard, { size: 16 }),
+                " \uCEA1\uCC98\uD55C \uD654\uBA74 \uBD99\uC5EC\uB123\uAE30")),
+            React.createElement("span", { className: "text-xs w-full", style: { color: C.muted } },
+                "\uC740\uD589\u00B7\uC99D\uAD8C \uC571\uC758 \uACC4\uC88C \uBAA9\uB85D \uD654\uBA74\uC744 \uC5EC\uB7EC \uC7A5 \uD55C\uAEBC\uBC88\uC5D0 \uC62C\uB9AC\uC138\uC694. \uC774\uBBF8 \uC788\uB294 \uC0C1\uD488\uC740 ",
+                React.createElement("b", null, "\uAC19\uC73C\uBA74 \uAC74\uB108\uB6F0\uACE0"),
+                ", \uC794\uC561\u00B7\uB9CC\uAE30\uC77C\uC774 \uB2E4\uB974\uBA74 \uC54C\uB824\uB4DC\uB824\uC694.",
+                IS_DESKTOP ? " Ctrl+V · 끌어다 놓기도 됩니다." : ""),
+            !cfg.geminiKey && React.createElement("button", { onClick: onOpenSettings, className: "text-xs underline", style: { color: C.accent } }, "Gemini API \uD0A4 \uC124\uC815\uD558\uAE30"),
+            doneMsg && React.createElement("span", { className: "text-xs", style: { color: C.positive } }, doneMsg),
+            error && React.createElement("div", { className: "text-xs w-full p-3 rounded-lg", style: { color: C.negative, background: C.negativeSoft, whiteSpace: "pre-wrap" } }, error),
+            busy && (React.createElement("div", { className: "w-full" },
+                React.createElement(AiProgress, { stage: stage || "AI 가 읽는 중", startedAt: startedAt, expectedMs: 15000 * Math.max(1, (count && count.total) || 1), note: count && count.total > 1 ? `사진 ${count.total}장을 차례로 읽고 있어요 (${count.done}/${count.total} 완료).` : "보통 10~20초 걸립니다." })))),
+        rows && React.createElement(SavingsImportModal, { rows: rows, savings: savings, onConfirm: apply, onClose: () => setRows(null) })));
+}
+function SavingsImportModal({ rows, savings, onConfirm, onClose }) {
+    const ownerNames = useMemo(() => Array.from(new Set((savings || []).map((s) => s.owner).filter(Boolean))), [savings]);
+    const [owner, setOwner] = useState("");
+    const [state, setState] = useState(() => rows.map((r, i) => ({
+        key: i, ...r,
+        pick: r.status === "changed" || (r.status === "new" && r.item.kind !== "입출금"),
+        useBalance: !!r.balanceChanged, useMaturity: !!r.maturityChanged,
+        newBalance: r.item.balance, newMaturity: r.item.maturityDate,
+        name: r.item.name || (r.item.bank ? `${r.item.bank} 계좌` : "이름 없는 계좌"),
+        kind: r.item.kind === "입출금" ? "예금" : r.item.kind,
+        owner: r.item.owner || "",
+    })));
+    const upd = (key, patch) => setState((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+    const changed = state.filter((r) => r.status === "changed");
+    const fresh = state.filter((r) => r.status === "new");
+    const same = state.filter((r) => r.status === "same");
+    const picked = state.filter((r) => r.status !== "same" && r.pick && (r.status === "new" || r.useBalance || r.useMaturity));
+    const confirm = () => onConfirm(picked.map((r) => (r.status === "new" ? { ...r, owner: r.owner || owner } : r)));
+    const box = (on) => ({ background: on ? "#FAF9F6" : "transparent", border: `1px solid ${C.border}`, opacity: on ? 1 : 0.5 });
+    return (React.createElement("div", { className: "fixed inset-0 flex items-center justify-center p-4 z-20", style: { background: "rgba(24,26,32,0.5)" }, onMouseDown: (e) => { if (e.target === e.currentTarget)
+            onClose(); } },
+        React.createElement(Card, { style: { maxWidth: 680, maxHeight: "88vh", overflowY: "auto" }, className: "w-full relative fade-in-up" },
+            React.createElement("div", { className: "modal-topbar items-start mb-1", style: { background: C.surface, justifyContent: "space-between" } },
+                React.createElement("div", null,
+                    React.createElement("div", { className: "text-xs tracking-widest", style: { color: C.accent } }, "ACCOUNTS"),
+                    React.createElement("h3", { className: "text-lg font-semibold", style: { fontFamily: SERIF } }, "\uD1B5\uC7A5 \uCEA1\uCC98 \uD655\uC778")),
+                React.createElement(IconBtn, { onClick: onClose },
+                    React.createElement(IconX, { size: 16 }))),
+            React.createElement("div", { className: "flex gap-2 flex-wrap text-xs mt-2 mb-4" },
+                React.createElement("span", { className: "px-2 py-0.5 rounded-full font-medium", style: { background: C.negativeSoft, color: C.negative } },
+                    "\uB2E4\uB984 ",
+                    changed.length),
+                React.createElement("span", { className: "px-2 py-0.5 rounded-full font-medium", style: { background: C.positiveSoft, color: C.positive } },
+                    "\uC0C8 \uC0C1\uD488 ",
+                    fresh.length),
+                React.createElement("span", { className: "px-2 py-0.5 rounded-full font-medium", style: { background: "#EFEAE0", color: C.inkSoft } },
+                    "\uAC19\uC544\uC11C \uAC74\uB108\uB700 ",
+                    same.length)),
+            changed.length > 0 && (React.createElement("div", { className: "mb-5" },
+                React.createElement("div", { className: "text-sm font-medium mb-2" }, "\uAE30\uC874 \uC0C1\uD488\uACFC \uB2E4\uB978 \uAC83 \u2014 \uACE0\uCE60 \uD56D\uBAA9\uC744 \uACE0\uB974\uC138\uC694"),
+                React.createElement("div", { className: "flex flex-col gap-2" }, changed.map((r) => (React.createElement("div", { key: r.key, className: "p-3 rounded-xl", style: box(r.pick) },
+                    React.createElement("label", { className: "flex items-center gap-2 text-sm font-medium" },
+                        React.createElement("input", { type: "checkbox", checked: r.pick, onChange: (e) => upd(r.key, { pick: e.target.checked }), style: { width: 16, height: 16, accentColor: C.accent } }),
+                        r.existing.name,
+                        r.existing.owner ? ` · ${r.existing.owner}` : "",
+                        React.createElement("span", { className: "text-xs font-normal", style: { color: C.muted } }, r.item.accountNumber)),
+                    r.balanceChanged && (React.createElement("div", { className: "flex items-center gap-2 flex-wrap mt-2 text-xs" },
+                        React.createElement("label", { className: "flex items-center gap-1.5" },
+                            React.createElement("input", { type: "checkbox", checked: r.useBalance, onChange: (e) => upd(r.key, { useBalance: e.target.checked }), style: { accentColor: C.accent } }),
+                            " \uC794\uC561"),
+                        React.createElement("span", { style: { color: C.muted } },
+                            "\uC571 ",
+                            formatWon(r.appBalance),
+                            " \u2192"),
+                        React.createElement("div", { style: { width: 150 } },
+                            React.createElement(MoneyInput, { value: r.newBalance == null ? "" : String(r.newBalance), onChange: (v) => upd(r.key, { newBalance: v === "" ? null : Number(v) }) })),
+                        React.createElement("span", { style: { color: (r.newBalance || 0) >= r.appBalance ? C.positive : C.negative } },
+                            (r.newBalance || 0) >= r.appBalance ? "+" : "−",
+                            formatWon(Math.abs((r.newBalance || 0) - r.appBalance))))),
+                    r.balanceChanged && r.existing.type === "투자" && r.item.profit != null && r.newBalance != null && (React.createElement("div", { className: "text-xs mt-1.5", style: { color: C.muted } },
+                        "\uC6D0\uAE08 ",
+                        formatWon(r.newBalance - r.item.profit),
+                        "\uB85C \uD568\uAED8 \uB9DE\uCDA4 (\uD3C9\uAC00\uC190\uC775 ",
+                        r.item.profit >= 0 ? "+" : "−",
+                        formatWon(Math.abs(r.item.profit)),
+                        ")")),
+                    r.maturityChanged && (React.createElement("div", { className: "flex items-center gap-2 flex-wrap mt-2 text-xs" },
+                        React.createElement("label", { className: "flex items-center gap-1.5" },
+                            React.createElement("input", { type: "checkbox", checked: r.useMaturity, onChange: (e) => upd(r.key, { useMaturity: e.target.checked }), style: { accentColor: C.accent } }),
+                            " \uB9CC\uAE30\uC77C"),
+                        React.createElement("span", { style: { color: C.muted } },
+                            "\uC571 ",
+                            r.appMaturity || "없음",
+                            " \u2192"),
+                        React.createElement("div", { style: { width: 270, maxWidth: "100%" } },
+                            React.createElement(DateInput, { value: r.newMaturity, onChange: (v) => upd(r.key, { newMaturity: v }) })))))))))),
+            fresh.length > 0 && (React.createElement("div", { className: "mb-5" },
+                React.createElement("div", { className: "flex items-center justify-between gap-2 flex-wrap mb-2" },
+                    React.createElement("div", { className: "text-sm font-medium" }, "\uC0C8\uB85C \uB4F1\uB85D\uD560 \uC0C1\uD488"),
+                    React.createElement("div", { style: { width: 200 } },
+                        React.createElement(TextInput, { value: owner, onChange: (e) => setOwner(e.target.value), placeholder: "\uB204\uAD6C \uD1B5\uC7A5? (\uBE44\uC6B0\uBA74 \uADF8\uB300\uB85C)", list: "import-owner-suggestions" })),
+                    React.createElement("datalist", { id: "import-owner-suggestions" }, ownerNames.map((o) => React.createElement("option", { key: o, value: o })))),
+                React.createElement("div", { className: "flex flex-col gap-2" }, fresh.map((r) => (React.createElement("div", { key: r.key, className: "p-3 rounded-xl", style: box(r.pick) },
+                    React.createElement("div", { className: "flex items-center gap-2 flex-wrap" },
+                        React.createElement("input", { type: "checkbox", checked: r.pick, onChange: (e) => upd(r.key, { pick: e.target.checked }), style: { width: 16, height: 16, accentColor: C.accent } }),
+                        React.createElement("div", { style: { flex: "1 1 160px", minWidth: 140 } },
+                            React.createElement(TextInput, { value: r.name, onChange: (e) => upd(r.key, { name: e.target.value }) })),
+                        React.createElement(SelectInput, { value: r.kind, onChange: (e) => upd(r.key, { kind: e.target.value }), style: { width: 84 } },
+                            React.createElement("option", null, "\uC608\uAE08"),
+                            React.createElement("option", null, "\uC801\uAE08"),
+                            React.createElement("option", null, "\uD22C\uC790")),
+                        React.createElement("div", { style: { width: 140 } },
+                            React.createElement(MoneyInput, { value: r.newBalance == null ? "" : String(r.newBalance), onChange: (v) => upd(r.key, { newBalance: v === "" ? null : Number(v) }), placeholder: "\uC794\uC561" }))),
+                    React.createElement("div", { className: "flex items-center gap-2 flex-wrap mt-1.5 text-xs", style: { color: C.muted } },
+                        r.item.bank && React.createElement("span", null, r.item.bank),
+                        r.item.accountNumber && React.createElement("span", { style: { fontFamily: "monospace" } }, r.item.accountNumber),
+                        r.item.kind === "입출금" && React.createElement("span", { style: { color: C.negative } }, "\uC785\uCD9C\uAE08 \uD1B5\uC7A5 \u2014 \uC608\uC801\uAE08\uC774\uBA74 \uCCB4\uD06C\uD558\uC138\uC694"),
+                        r.kind === "투자" && r.item.profit != null && r.newBalance != null && React.createElement("span", null,
+                            "\uC6D0\uAE08 ",
+                            formatWon(r.newBalance - r.item.profit),
+                            " \u00B7 \uD3C9\uAC00\uC190\uC775 ",
+                            r.item.profit >= 0 ? "+" : "−",
+                            formatWon(Math.abs(r.item.profit))),
+                        r.kind !== "투자" && React.createElement("span", { className: "flex items-center gap-1.5" },
+                            React.createElement("span", { className: "whitespace-nowrap" }, "\uB9CC\uAE30"),
+                            React.createElement("span", { style: { width: 250, maxWidth: "100%" } },
+                                React.createElement(DateInput, { value: r.newMaturity, onChange: (v) => upd(r.key, { newMaturity: v }) })))))))))),
+            same.length > 0 && (React.createElement("div", { className: "mb-2" },
+                React.createElement("div", { className: "text-sm font-medium mb-1", style: { color: C.muted } }, "\uAC19\uC544\uC11C \uAC74\uB108\uB700"),
+                React.createElement("div", { className: "text-xs leading-relaxed", style: { color: C.muted } }, same.map((r) => `${r.existing.name} ${formatWon(r.appBalance)}`).join(" · ")))),
+            React.createElement("div", { className: "mt-5 flex justify-end gap-2" },
+                React.createElement("button", { onClick: onClose, className: "px-4 py-2 rounded-lg text-sm", style: { color: C.muted } }, "\uCDE8\uC18C"),
+                React.createElement(PrimaryBtn, { onClick: confirm, disabled: picked.length === 0 },
+                    React.createElement(IconCheck, { size: 14 }),
+                    " ",
+                    picked.length,
+                    "\uAC1C \uBC18\uC601")))));
+}
 // ---------- 예적금/투자 (탭 전환) ----------
-function SavingsInvestTab({ savings, setSavings, accounts }) {
+function SavingsInvestTab({ savings, setSavings, accounts, cfg, onOpenSettings }) {
     const [subTab, setSubTab] = useState("savings");
     const savingsOnly = useMemo(() => savings.filter((s) => s.type !== "투자"), [savings]);
     const investOnly = useMemo(() => savings.filter((s) => s.type === "투자"), [savings]);
     return (React.createElement("div", { className: "flex flex-col gap-5 md:gap-6" },
+        React.createElement(SavingsImportPanel, { savings: savings, setSavings: setSavings, cfg: cfg || {}, onOpenSettings: onOpenSettings }),
         React.createElement("div", { className: "flex gap-2" },
             React.createElement("button", { onClick: () => setSubTab("savings"), className: "px-4 py-2 rounded-lg text-sm font-medium", style: { background: subTab === "savings" ? C.ink : C.surface, color: subTab === "savings" ? "#fff" : C.inkSoft, border: `1px solid ${subTab === "savings" ? C.ink : C.border}` } }, "\uC608\uC801\uAE08"),
             React.createElement("button", { onClick: () => setSubTab("invest"), className: "px-4 py-2 rounded-lg text-sm font-medium", style: { background: subTab === "invest" ? C.ink : C.surface, color: subTab === "invest" ? "#fff" : C.inkSoft, border: `1px solid ${subTab === "invest" ? C.ink : C.border}` } }, "\uD22C\uC790")),
